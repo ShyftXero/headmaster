@@ -270,9 +270,12 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
     // ---- learn: newest value wins ------------------------------------------------------------
     @Override
     public ResponseReceivedAction handleHttpResponseReceived(HttpResponseReceived r) {
-        // 401/403: the app answers an unauthenticated request with a fresh anonymous cookie; never learn that one
+        // 401/403: the app answers an unauthenticated request with a fresh anonymous cookie; never learn that one.
+        // TLS gate (parity with HM-01): a plaintext response can be forged by a network attacker, so don't let it seed the
+        // jar that then feeds HTTPS scans (session fixation). The HTTP opt-in lifts this for a genuinely HTTP-only target.
         String host = r.initiatingRequest().httpService().host();
         if (learn.contains(r.toolSource().toolType()) && inScope(host) && !capturePaused
+                && (r.initiatingRequest().httpService().secure() || allowHttpInject)
                 && r.statusCode() != 401 && r.statusCode() != 403) {
             Session session = sessions.forHost(host);
             synchronized (session) { // HM-10: publish this response's cookies and followed headers together, so injection
@@ -299,7 +302,9 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
             String host = r.httpService().host();
             if (seen.add(host.toLowerCase()) && !knownHost(host))
                 SwingUtilities.invokeLater(() -> { hosts.add(false, host); attention("new host seen in Proxy: " + host); });
-            if (learn.contains(ToolType.PROXY) && inScope(host) && !capturePaused) {
+            // TLS gate (parity with HM-01): don't learn a session from a plaintext request unless the HTTP opt-in is on.
+            if (learn.contains(ToolType.PROXY) && inScope(host) && !capturePaused
+                    && (r.httpService().secure() || allowHttpInject)) {
                 String cookieHdr = r.headerValue("Cookie");
                 if (!warnedDupCookie && hasDuplicateCookieNames(cookieHdr)) { // HM-09: name-only identity keeps the last of two
                     warnedDupCookie = true;
@@ -414,7 +419,7 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         var req = d.request();
         calls.incrementAndGet();
         if (!inScope(req.httpService().host())) {
-            trace("rule hook skipped " + req.httpService().host() + req.path() + ": host not ticked");
+            trace("rule hook skipped " + req.httpService().host() + req.pathWithoutQuery() + ": host not ticked");
             return ActionResult.actionResult(req);
         }
         return ActionResult.actionResult(inject(req, "rule"));
@@ -453,9 +458,11 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
             } // TODO(followup): full immutable-session-snapshot swap (one atomic publish of the whole jar).
             // HM-01: don't put the FOLLOWED session (captured cookies/headers) on a plaintext request — it would leak the
             // cookie/token in the clear. We only withhold HeadMaster's own followed values; a cookie the request already
-            // carries is left untouched. Caveat: statics and operator-authored rules are NOT gated here (same as any header
-            // the operator types), so a rule like `Set X = ${cookie:sid}` can still place a captured secret on HTTP by design.
-            if (injectFollowed(in.httpService().secure(), allowHttpInject)) {
+            // carries is left untouched. Statics stay independent (the operator typed those literal values). When withheld,
+            // rules also will not resolve ${cookie:}/${header:} from the captured jars (see applyRules), so a rule cannot
+            // smuggle a captured secret onto HTTP either; the opt-in lifts both.
+            boolean followed = injectFollowed(in.httpService().secure(), allowHttpInject);
+            if (followed) {
                 if (!cookieVals.isEmpty())
                     req = setHeader(req, "Cookie", merge(req.headerValue("Cookie"), cookieVals));
                 for (var e : hdrVals.entrySet()) {
@@ -464,10 +471,10 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
                 }
             } else if (!cookieVals.isEmpty() || !hdrVals.isEmpty()) {
                 notes.add("skipped: plaintext"); // visible in the activity summary; enable the HTTP opt-in to override
-                trace("withheld followed session on plaintext " + in.httpService().host() + in.path()
+                trace("withheld followed session on plaintext " + in.httpService().host() + in.pathWithoutQuery()
                         + " (tick \"Inject session on plaintext HTTP\" to override)");
             }
-            req = applyRules(req, notes, session); // notes collects QUERY/BODY rule labels (header/cookie rules show in the diff)
+            req = applyRules(req, notes, session, followed); // followed=false also denies rules the captured jars (HM-01 parity)
             // HM-06: the summary and counters describe the FINAL request, not every step we tried. A header set then removed
             // by a later rule is absent from the diff; a value injected but identical to what was there is not counted.
             var set = new ArrayList<>(headerChanges(headerPairs(in), headerPairs(req)));
@@ -475,9 +482,9 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
             boolean diff = !Arrays.equals(in.toByteArray().getBytes(), req.toByteArray().getBytes());
             (diff ? changed : unchanged).incrementAndGet();
             if (diff)
-                lastApplied = java.time.LocalTime.now().withNano(0) + " " + req.httpService().host() + req.path() + " [" + via
+                lastApplied = java.time.LocalTime.now().withNano(0) + " " + req.httpService().host() + req.pathWithoutQuery() + " [" + via
                         + "] -> " + (set.isEmpty() ? "changed" : String.join(", ", set));
-            trace((diff ? "modified" : "unchanged") + " [" + via + "] " + req.httpService().host() + req.path()
+            trace((diff ? "modified" : "unchanged") + " [" + via + "] " + req.httpService().host() + req.pathWithoutQuery()
                     + " | statics=" + statics.size() + " cookies=" + cookieVals.size() + " headers=" + hdrVals.size());
             return req;
         } catch (RuntimeException e) { // Burp swallows an exception from here; show it instead of silently doing nothing
@@ -719,16 +726,18 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         return m.find() ? m.replaceAll(replacement) : null;
     }
 
-    /** Apply the rules, in order, after the follow/static steps. Each rule is its own failure domain. */
-    private HttpRequest applyRules(HttpRequest in, List<String> set, Session session) {
+    /** Apply the rules, in order, after the follow/static steps. Each rule is its own failure domain. `followed` is the
+     *  HM-01 TLS gate: when false (plaintext, no opt-in) a rule's ${cookie:}/${header:} must NOT resolve from the captured
+     *  jars, or a rule could place a captured secret on HTTP that HM-01 just withheld. It still reads what the request carries. */
+    private HttpRequest applyRules(HttpRequest in, List<String> set, Session session, boolean followed) {
         var jar = session.cookies;
         var hdrJar = session.headers;
         var list = rules;
         if (list.isEmpty()) return in;
         long n = ruleCounter.incrementAndGet();
         var cur = new HttpRequest[]{in};
-        UnaryOperator<String> cookieOf = nm -> { Val v = jar.get(nm); return v != null ? v.value() : parse(cur[0].headerValue("Cookie")).get(nm); };
-        UnaryOperator<String> headerOf = nm -> { Val v = hdrJar.get(nm.toLowerCase()); return v != null ? v.value() : cur[0].headerValue(nm); };
+        UnaryOperator<String> cookieOf = nm -> { Val v = followed ? jar.get(nm) : null; return v != null ? v.value() : parse(cur[0].headerValue("Cookie")).get(nm); };
+        UnaryOperator<String> headerOf = nm -> { Val v = followed ? hdrJar.get(nm.toLowerCase()) : null; return v != null ? v.value() : cur[0].headerValue(nm); };
         for (RRule r : list) {
             try {
                 String v = r.act() == RAct.REMOVE ? "" : expand(r.value(), cookieOf, headerOf, n, r.act() == RAct.REPLACE);
