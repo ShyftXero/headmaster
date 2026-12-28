@@ -55,7 +55,11 @@ import java.util.stream.Collectors;
  * tool scope (Scanner/Repeater/Proxy...) and URL scope. Put it LAST.
  */
 public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAction {
-    // ponytail: keyed by name only (one target host per assessment), add host to key if needed
+    // ponytail: keyed by name only (one target host per assessment), add host to key if needed.
+    // HM-09: cookies/headers are identified by NAME ONLY — no Domain/Path/Secure metadata is stored, so two same-name
+    // cookies scoped to different paths collapse to one (the caller warns via hasDuplicateCookieNames). What keeps a
+    // `Secure` cookie from leaking is HM-01's TLS guard in inject(), not cookie-attribute matching here.
+    // TODO(followup): full RFC cookie-scope metadata (store Domain/Path/Secure + scheme/host/path matching).
     /** `at` = when the value last CHANGED; a frozen value is never replaced by what the app sends or sets later. */
     private record Val(String value, long at, String host, boolean frozen) {
         Val(String value, long at, String host) { this(value, at, host, false); }
@@ -63,6 +67,9 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
     private static final class Session {
         final Map<String, Val> cookies = new ConcurrentHashMap<>();
         final Map<String, Val> headers = new ConcurrentHashMap<>();
+        // HM-03: last capture source ("response"/"proxy-request") per "kind\0name", in-memory only (never persisted);
+        // used solely to warn when a value is overwritten from a different source.
+        final Map<String, String> source = new ConcurrentHashMap<>();
     }
 
     // A single volatile swap publishes the policy and its matching jars together.
@@ -160,10 +167,15 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
 
     private volatile Set<String> names = Set.of();  // cookies to follow; empty = every cookie
     private volatile Map<String, String> hdrs = Map.of(); // headers to follow: lower-case -> configured casing
+    private volatile boolean allowHttpInject;       // HM-01: opt-in to put the followed session on plaintext HTTP (unsafe)
+    private volatile boolean capturePaused;         // HM-03: while true, learn nothing new (scope discovery still runs)
+    private volatile boolean warnedDupCookie;       // HM-09: the same-name-cookie ambiguity is flagged once, not per request
     private volatile List<String[]> statics = List.of();   // {name, value}; value null = remove header
     private int staticBad;                                  // static-header lines that were not usable
-    private final java.util.concurrent.atomic.AtomicLong calls = new java.util.concurrent.atomic.AtomicLong();   // Burp ran the rule
-    private final java.util.concurrent.atomic.AtomicLong applied = new java.util.concurrent.atomic.AtomicLong(); // ...on a ticked host
+    private final java.util.concurrent.atomic.AtomicLong calls = new java.util.concurrent.atomic.AtomicLong();       // Burp ran the rule
+    private final java.util.concurrent.atomic.AtomicLong hostMatched = new java.util.concurrent.atomic.AtomicLong(); // ...on a ticked host (inject ran)
+    private final java.util.concurrent.atomic.AtomicLong changed = new java.util.concurrent.atomic.AtomicLong();     // ...and the final request really differed (HM-06)
+    private final java.util.concurrent.atomic.AtomicLong unchanged = new java.util.concurrent.atomic.AtomicLong();   // ...but nothing actually changed
     private volatile String lastApplied = "";
     private final java.util.concurrent.atomic.AtomicLong failed = new java.util.concurrent.atomic.AtomicLong();
     private volatile String lastError = "";
@@ -185,6 +197,10 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
     private final JTable rulesTable = new JTable(rulesModel);
     private final JTextField namesF = new JTextField(30), hdrsF = new JTextField(30);
     private final JTextArea staticF = new JTextArea(3, 40);
+    private final JCheckBox allowHttpBox = new JCheckBox("Inject session on plaintext HTTP (unsafe)"); // HM-01
+    private final JToggleButton pauseBtn = new JToggleButton("Pause capture");  // HM-03
+    private final JToggleButton revealBtn = new JToggleButton("Reveal values"); // HM-12
+    private boolean revealValues;               // HM-12: captured values are masked in the table until this is on
     private final Map<ToolType, JCheckBox> toolBoxes = new EnumMap<>(ToolType.class);
     private final CapModel caps = new CapModel();
     private final JTable capTable = new JTable(caps);           // captured cookies/headers, live
@@ -212,7 +228,7 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
     private volatile boolean ruleBusy;                                      // a rule change is being written to Burp
     private volatile RuleInfo rule = new RuleInfo(RuleState.ABSENT, "");
     private java.util.concurrent.ScheduledExecutorService poller;
-    private boolean pollFailed;
+    private volatile boolean pollFailed; // HM-06(d): read on the EDT (guide) and written on the poll thread
     private boolean polled;      // the rule has been read at least once
     private boolean hadCaptured; // a session was already captured (so only the first capture raises the dot)
     private boolean loaded;
@@ -256,19 +272,21 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
     public ResponseReceivedAction handleHttpResponseReceived(HttpResponseReceived r) {
         // 401/403: the app answers an unauthenticated request with a fresh anonymous cookie; never learn that one
         String host = r.initiatingRequest().httpService().host();
-        if (learn.contains(r.toolSource().toolType()) && inScope(host)
+        if (learn.contains(r.toolSource().toolType()) && inScope(host) && !capturePaused
                 && r.statusCode() != 401 && r.statusCode() != 403) {
             Session session = sessions.forHost(host);
-            var jar = session.cookies;
-            for (Cookie c : r.cookies()) {
-                if (!wanted(c.name())) continue;
-                boolean dead = c.value().isEmpty()
-                        || c.expiration().map(e -> e.isBefore(ZonedDateTime.now())).orElse(false);
-                if (dead) jar.computeIfPresent(c.name(), (k, old) -> old.frozen() ? old : null); // frozen: logout can't drop it
-                else put(jar, c.name(), c.value(), host);
-                api.logging().logToOutput((dead ? "drop " : "set  ") + c.name() + " <- " + r.toolSource().toolType());
+            synchronized (session) { // HM-10: publish this response's cookies and followed headers together, so injection
+                var jar = session.cookies; //       never reads a new cookie without its matching header (full snapshot swap deferred)
+                for (Cookie c : r.cookies()) {
+                    if (!wanted(c.name())) continue;
+                    boolean dead = c.value().isEmpty()
+                            || c.expiration().map(e -> e.isBefore(ZonedDateTime.now())).orElse(false);
+                    if (dead) jar.computeIfPresent(c.name(), (k, old) -> old.frozen() ? old : null); // frozen: logout can't drop it
+                    else learnValue(session, true, c.name(), c.value(), host, "response");
+                    api.logging().logToOutput((dead ? "drop " : "set  ") + c.name() + " <- " + r.toolSource().toolType());
+                }
+                learnHeaders(r.headers(), host, session, "response");
             }
-            learnHeaders(r.headers(), host, session);
             refresh();
         }
         return ResponseReceivedAction.continueWith(r);
@@ -281,23 +299,66 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
             String host = r.httpService().host();
             if (seen.add(host.toLowerCase()) && !knownHost(host))
                 SwingUtilities.invokeLater(() -> { hosts.add(false, host); attention("new host seen in Proxy: " + host); });
-            if (learn.contains(ToolType.PROXY) && inScope(host)) {
+            if (learn.contains(ToolType.PROXY) && inScope(host) && !capturePaused) {
+                String cookieHdr = r.headerValue("Cookie");
+                if (!warnedDupCookie && hasDuplicateCookieNames(cookieHdr)) { // HM-09: name-only identity keeps the last of two
+                    warnedDupCookie = true;
+                    attention("duplicate same-name cookie in a request: HeadMaster keys by name only and keeps the last");
+                    trace("duplicate same-name cookie seen (name-only identity cannot tell scoped duplicates apart)");
+                }
                 Session session = sessions.forHost(host);
-                var jar = session.cookies;
-                parse(r.headerValue("Cookie")).forEach((n, v) -> { if (wanted(n)) put(jar, n, v, host); });
-                learnHeaders(r.headers(), host, session);
+                synchronized (session) { // HM-10: cookie + followed headers from one request are learned together
+                    parse(cookieHdr).forEach((n, v) -> { if (wanted(n)) learnValue(session, true, n, v, host, "proxy-request"); });
+                    learnHeaders(r.headers(), host, session, "proxy-request");
+                }
                 refresh();
             }
         }
         return RequestToBeSentAction.continueWith(r);
     }
 
-    private void learnHeaders(List<HttpHeader> hs, String host, Session session) {
-        var hdrJar = session.headers;
+    private void learnHeaders(List<HttpHeader> hs, String host, Session session, String src) {
         for (HttpHeader h : hs) {
             String k = h.name().toLowerCase();
-            if (hdrs.containsKey(k)) put(hdrJar, k, h.value(), host);
+            if (hdrs.containsKey(k)) learnValue(session, false, k, h.value(), host, src);
         }
+    }
+
+    /**
+     * Learn one value, warning (HM-03) when it overwrites a DIFFERENT value that came from another host or capture
+     * source (e.g. a Proxy request clobbering a response-learned cookie) — the classic "other account / stale response
+     * overwrote my good session" footgun. Detection only: the value is still taken (never blocked).
+     */
+    // TODO(followup) Slice C: promote-on-validated-auth, Recapture-from-selected-exchange, Validate-with-response-matcher,
+    // and an explicit Renew/refresh flow. This minimum only warns on a suspicious overwrite; it never auto-promotes.
+    private void learnValue(Session s, boolean cookie, String name, String value, String host, String src) {
+        var jar = cookie ? s.cookies : s.headers;
+        String sKey = (cookie ? "cookie\0" : "header\0") + name;
+        if (overwriteWarn(jar.get(name), value, host, s.source.get(sKey), src)) {
+            attention("value for " + name + " changed (source=" + src + ")");
+            trace("value for " + name + " changed (host " + jar.get(name).host() + "->" + host + ", source=" + src + ")");
+        }
+        put(jar, name, value, host);
+        Val now = jar.get(name);
+        if (now != null && now.value().equals(value)) s.source.put(sKey, src); // record where the stored value came from
+    }
+
+    /** Is replacing `old` with a value from (host, src) the kind of overwrite worth warning about (HM-03)? Pure, self-checked. */
+    static boolean overwriteWarn(Val old, String newValue, String host, String prevSrc, String src) {
+        if (old == null || old.frozen() || old.value().equals(newValue)) return false; // nothing meaningfully replaced
+        return !old.host().equalsIgnoreCase(host) || (prevSrc != null && !prevSrc.equals(src));
+    }
+
+    /** A Cookie header carrying two entries of the same name; parse() keeps only the last. HM-09: name-only identity
+     *  cannot distinguish same-name cookies scoped to different paths/domains, so the caller flags it once. Pure. */
+    static boolean hasDuplicateCookieNames(String cookieHeader) {
+        if (cookieHeader == null) return false;
+        var seen = new HashSet<String>();
+        for (String p : cookieHeader.split(";\\s*")) {
+            int i = p.indexOf('=');
+            if (i > 0 && !seen.add(p.substring(0, i).trim())) return true;
+        }
+        return false;
     }
 
     /** Store a value; an unchanged value keeps its old entry, so "Updated" means "last changed". */
@@ -372,35 +433,52 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         return r.hasHeader(name) ? r.withUpdatedHeader(name, value) : r.withAddedHeader(name, value);
     }
 
+    /** Whether HeadMaster's own FOLLOWED session (cookies + headers) may be injected: only over TLS, unless the operator
+     *  opted in to plaintext. Statics are NOT gated by this (the operator typed those). Pure, self-checked (HM-01). */
+    static boolean injectFollowed(boolean secure, boolean allowHttp) { return secure || allowHttp; }
+
     /** Statics, followed cookies and followed headers onto a request; `via` says which Burp hook called us. */
     private HttpRequest inject(HttpRequest in, String via) {
         var req = in;
+        hostMatched.incrementAndGet(); // reached only for ticked hosts (performAction gates on inScope)
         try {
-            var set = new ArrayList<String>(); // what is verified to be on the request we hand back to Burp
-            for (String[] s : statics) {
+            var notes = new ArrayList<String>(); // things a header diff can't show: the plaintext skip, query/body rules
+            for (String[] s : statics)            // statics stay independent of the TLS guard
                 req = s[1] == null ? req.withRemovedHeader(s[0]) : setHeader(req, s[0], s[1]);
-                if ((s[1] == null) != req.hasHeader(s[0])) set.add((s[1] == null ? "-" : "") + s[0]);
-            }
             Session session = sessions.forHost(in.httpService().host());
-            var jar = session.cookies;
-            var hdrJar = session.headers;
-            if (!jar.isEmpty()) {
-                req = setHeader(req, "Cookie", merge(req.headerValue("Cookie"), values(jar)));
-                if (req.hasHeader("Cookie")) set.add("Cookie");
-            }
-            for (var e : hdrJar.entrySet()) {
-                String configured = hdrs.get(e.getKey());
-                if (configured != null) {
-                    req = setHeader(req, configured, e.getValue().value());
-                    if (req.hasHeader(configured)) set.add(configured);
+            Map<String, String> cookieVals, hdrVals;
+            synchronized (session) { // HM-10: read cookies and headers together, one consistent capture per request
+                cookieVals = values(session.cookies);
+                hdrVals = values(session.headers);
+            } // TODO(followup): full immutable-session-snapshot swap (one atomic publish of the whole jar).
+            // HM-01: don't put the FOLLOWED session (captured cookies/headers) on a plaintext request — it would leak the
+            // cookie/token in the clear. We only withhold HeadMaster's own followed values; a cookie the request already
+            // carries is left untouched. Caveat: statics and operator-authored rules are NOT gated here (same as any header
+            // the operator types), so a rule like `Set X = ${cookie:sid}` can still place a captured secret on HTTP by design.
+            if (injectFollowed(in.httpService().secure(), allowHttpInject)) {
+                if (!cookieVals.isEmpty())
+                    req = setHeader(req, "Cookie", merge(req.headerValue("Cookie"), cookieVals));
+                for (var e : hdrVals.entrySet()) {
+                    String configured = hdrs.get(e.getKey());
+                    if (configured != null) req = setHeader(req, configured, e.getValue());
                 }
+            } else if (!cookieVals.isEmpty() || !hdrVals.isEmpty()) {
+                notes.add("skipped: plaintext"); // visible in the activity summary; enable the HTTP opt-in to override
+                trace("withheld followed session on plaintext " + in.httpService().host() + in.path()
+                        + " (tick \"Inject session on plaintext HTTP\" to override)");
             }
-            req = applyRules(req, set, session);
-            applied.incrementAndGet();
-            lastApplied = java.time.LocalTime.now().withNano(0) + " " + req.httpService().host() + req.path() + " [" + via
-                    + "] -> " + (set.isEmpty() ? "nothing set" : String.join(", ", set));
-            trace("applied [" + via + "] " + lastApplied.substring(lastApplied.indexOf(' ') + 1) + " | statics=" + statics.size()
-                    + " cookies=" + jar.size() + " headers=" + hdrJar.size());
+            req = applyRules(req, notes, session); // notes collects QUERY/BODY rule labels (header/cookie rules show in the diff)
+            // HM-06: the summary and counters describe the FINAL request, not every step we tried. A header set then removed
+            // by a later rule is absent from the diff; a value injected but identical to what was there is not counted.
+            var set = new ArrayList<>(headerChanges(headerPairs(in), headerPairs(req)));
+            set.addAll(notes);
+            boolean diff = !Arrays.equals(in.toByteArray().getBytes(), req.toByteArray().getBytes());
+            (diff ? changed : unchanged).incrementAndGet();
+            if (diff)
+                lastApplied = java.time.LocalTime.now().withNano(0) + " " + req.httpService().host() + req.path() + " [" + via
+                        + "] -> " + (set.isEmpty() ? "changed" : String.join(", ", set));
+            trace((diff ? "modified" : "unchanged") + " [" + via + "] " + req.httpService().host() + req.path()
+                    + " | statics=" + statics.size() + " cookies=" + cookieVals.size() + " headers=" + hdrVals.size());
             return req;
         } catch (RuntimeException e) { // Burp swallows an exception from here; show it instead of silently doing nothing
             failed.incrementAndGet();
@@ -409,6 +487,33 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
             attention("could not modify a request: " + e);
             return in;
         }
+    }
+
+    private static List<String[]> headerPairs(HttpRequest r) {
+        return r.headers().stream().map(h -> new String[]{h.name(), h.value()}).toList();
+    }
+
+    /** How the final request's headers differ from the input's: "Name" when a header was added or changed, "-Name" when
+     *  removed (case-insensitive name match, final casing reported). Pure, so HM-06's "reflects the final request" is
+     *  self-checked without constructing an HttpRequest. */
+    static List<String> headerChanges(List<String[]> before, List<String[]> after) {
+        var b = groupHeaders(before);
+        var a = groupHeaders(after);
+        var out = new ArrayList<String>();
+        a.forEach((k, v) -> { if (!v.equals(b.get(k))) out.add(headerCasing(after, k)); }); // added or value-changed
+        b.forEach((k, v) -> { if (!a.containsKey(k)) out.add("-" + headerCasing(before, k)); }); // removed outright
+        return out;
+    }
+
+    private static LinkedHashMap<String, List<String>> groupHeaders(List<String[]> hs) {
+        var m = new LinkedHashMap<String, List<String>>();
+        for (String[] h : hs) m.computeIfAbsent(h[0].toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(h[1]);
+        return m;
+    }
+
+    private static String headerCasing(List<String[]> hs, String lower) {
+        for (String[] h : hs) if (h[0].toLowerCase(Locale.ROOT).equals(lower)) return h[0];
+        return lower;
     }
 
     static Map<String, String> parse(String cookieHeader) {
@@ -633,7 +738,9 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
                     case QUERY -> ruleQuery(cur[0], r, v);
                     case BODY -> ruleBody(cur[0], r, v);
                 };
-                if (out != null) { cur[0] = out; set.add(r.label()); }
+                // HM-06: header/cookie changes are reported by the final header diff; add a label only for the targets
+                // that diff can't see (query string, body), so nothing is double-counted or reported if later undone.
+                if (out != null) { cur[0] = out; if (r.tgt() == RTgt.QUERY || r.tgt() == RTgt.BODY) set.add(r.label()); }
             } catch (RuntimeException e) {
                 failed.incrementAndGet();
                 lastError = r.label() + ": " + e;
@@ -789,7 +896,12 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         b.add(button("Remove", e -> {
             stopEditing();
             int[] sel = hostTable.getSelectedRows();
-            for (int i = sel.length - 1; i >= 0; i--) hosts.rows.remove(sel[i]);
+            for (int i = sel.length - 1; i >= 0; i--) {
+                Row removed = hosts.rows.remove(sel[i]);
+                // HM-07(a): forget it in the auto-discovery dedup set so later Proxy traffic rediscovers the host as a
+                // fresh (unticked) row; without this a deleted host stays gone until the extension reloads.
+                if (removed.p != null) seen.removeIf(h -> removed.p.matcher(h).matches());
+            }
             hosts.fireTableDataChanged();
             hosts.changed();
         }));
@@ -998,6 +1110,12 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         toolWarn.setBorder(BorderFactory.createEmptyBorder(0, 6, 4, 6));
         toolWarn.setVisible(false);
         form.add(toolWarn);
+        allowHttpBox.setAlignmentX(Component.LEFT_ALIGNMENT);
+        allowHttpBox.setToolTipText("<html><body style='width:340px'>Off by default. HeadMaster never injects the followed "
+                + "session (captured cookies / Authorization / CSRF headers) onto a plaintext <b>http://</b> request, so the "
+                + "token can't leak in the clear. Tick only if the target is genuinely HTTP-only and you accept that.</body></html>");
+        allowHttpBox.addActionListener(e -> apply());
+        form.add(allowHttpBox);
 
         var statPane = new JPanel(new BorderLayout());
         var statLabel = new JLabel("Static headers, one per line: \"Name: value\" sets, \"-Name\" removes");
@@ -1232,30 +1350,54 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
             namesF.setText(nz(store.getString("names")));
             hdrsF.setText(nz(store.getString("headers")));
             staticF.setText(nz(store.getString("static")));
-            var saved = nz(store.getString("tools"));
-            toolBoxes.forEach((t, b) -> b.setSelected(saved.isEmpty()
-                    ? t == ToolType.PROXY || t == ToolType.SCANNER : saved.contains(t.name())));
+            allowHttpBox.setSelected("1".equals(store.getString("allowHttp"))); // HM-01: default OFF
+            var toolSel = selectedTools(store.getString("tools")); // RAW: a saved-empty ("none") selection differs from never-saved
+            toolBoxes.forEach((t, b) -> b.setSelected(toolSel.tools().contains(t)));
         }
         stopEditing();
         names = Collections.unmodifiableSet(csv(namesF.getText()));
+        pruneCookies(); // HM-02: the follow allowlist prunes captured cookies too, symmetric to the header prune below
         hdrs = csv(hdrsF.getText()).stream()
                 .filter(s -> !s.equalsIgnoreCase("cookie") && !s.equalsIgnoreCase("set-cookie")) // cookies have own field
                 .collect(Collectors.toUnmodifiableMap(String::toLowerCase, s -> s, (a, b) -> a));
         sessions.jars.values().forEach(j -> j.headers.keySet().removeIf(k -> !hdrs.containsKey(k)));
         statics = parseStatics(staticF.getText());
         staticBad = ignoredStatics(staticF.getText());
+        allowHttpInject = allowHttpBox.isSelected();
         var sel = toolBoxes.entrySet().stream().filter(e -> e.getValue().isSelected()).map(Map.Entry::getKey).toList();
         learn = sel.isEmpty() ? Set.of() : EnumSet.copyOf(sel);
         store.setString("names", namesF.getText().trim());
         store.setString("headers", hdrsF.getText().trim());
         store.setString("static", staticF.getText());
-        store.setString("tools", sel.stream().map(Enum::name).collect(Collectors.joining(",")));
+        store.setString("allowHttp", allowHttpInject ? "1" : "0");
+        // HM-08: an explicitly empty selection is saved as the sentinel "none", so a reload keeps it empty instead of
+        // falling back to the PROXY+SCANNER first-run defaults (null/absent).
+        store.setString("tools", sel.isEmpty() ? "none" : sel.stream().map(Enum::name).collect(Collectors.joining(",")));
         updateToolWarn();
         hosts.changed();
         refresh();
     }
 
     private boolean wanted(String n) { var s = names; return s.isEmpty() || s.contains(n); }
+
+    /** Drop captured cookies the follow allowlist excludes (HM-02: injection honors `names`, like learning already does). */
+    private void pruneCookies() {
+        sessions.jars.values().forEach(j -> j.cookies.keySet().removeIf(k -> !wanted(k)));
+    }
+
+    /** Which "Learn from" tools a saved setting selects, and whether it fell back to first-run defaults (HM-08):
+     *  null/absent/legacy-empty -> PROXY+SCANNER defaults; the sentinel "none" -> an explicit empty set; else the named
+     *  tools. Pure, self-checked. */
+    record ToolSel(Set<ToolType> tools, boolean defaulted) {}
+
+    static ToolSel selectedTools(String saved) {
+        if (saved == null || saved.isEmpty()) return new ToolSel(EnumSet.of(ToolType.PROXY, ToolType.SCANNER), true);
+        if (saved.equals("none")) return new ToolSel(EnumSet.noneOf(ToolType.class), false);
+        var names = Arrays.asList(saved.split(","));
+        var set = EnumSet.noneOf(ToolType.class);
+        for (ToolType t : TOOLS) if (names.contains(t.name())) set.add(t);
+        return new ToolSel(set, false);
+    }
 
     /** Coalesced: a busy scan can set the cookie many times a second, the table redraws at most every 150 ms. */
     private synchronized void refresh() {
@@ -1288,8 +1430,10 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
                 : "[ ] 2. Log in (incl. MFA) in the Burp browser; the cookie shows up in the list below");
         steps[2].setText((r.state() == RuleState.ON ? "[x]" : "[ ]")
                 + " 3. Burp session rule (Invoke a Burp extension > HeadMaster, only action): " + s3);
-        steps[3].setText("[ ] 4. Add the target to Target scope; exclude logout/sign-out URLs.");
-        steps[4].setText("[ ] 5. Dashboard > New scan > Crawl and audit: enter the start URL and start it. "
+        // HM-12: steps 4 and 5 are manual actions HeadMaster can't observe, so they are plain instructions (a "→" bullet),
+        // not "[ ]" checkboxes that would look like trackable progress and never tick.
+        steps[3].setText("→ 4. Add the target to Target scope; exclude logout/sign-out URLs.");
+        steps[4].setText("→ 5. Dashboard > New scan > Crawl and audit: enter the start URL and start it. "
                 + "While it runs, the cookie value below should keep changing.");
         ruleBtn.setText(switch (r.state()) { case ABSENT -> "Add rule"; case OFF -> "Enable"; case ON -> "Disable"; });
         ruleBtn.setEnabled(!ruleBusy);
@@ -1313,11 +1457,17 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
                 + (rules.isEmpty() ? "" : ", " + rules.size() + " rule(s)")
                 + (statics.isEmpty() ? "" : ", setting " + statics.stream().map(x -> (x[1] == null ? "-" : "") + x[0])
                         .collect(Collectors.joining(", ")));
-        if (r.state() == RuleState.ON && !hostRules.isEmpty()) {
-            banner.setText("● LIVE: modifying " + (r.tools().isEmpty() ? "?" : r.tools()) + " requests to "
-                    + abbr(hostsTxt, 70) + " - " + abbr(what, 110)
+        if (pollFailed) { // HM-06(d): until a poll succeeds we genuinely don't know the rule's state; don't claim OFF/LIVE
+            banner.setText("◌ Rule status unknown: could not read Burp's session rules (retrying every 2s)");
+            banner.setBackground(new Color(0xDD, 0xDD, 0xDD));
+            banner.setForeground(new Color(0x33, 0x33, 0x33));
+        } else if (r.state() == RuleState.ON && !hostRules.isEmpty()) {
+            // HM-06(c): "LIVE" only once a request was actually modified; configured-but-no-traffic-yet is "Armed".
+            boolean live = changed.get() > 0;
+            banner.setText((live ? "● LIVE: modifying " : "◐ Armed (configured, waiting for traffic): will modify ")
+                    + (r.tools().isEmpty() ? "?" : r.tools()) + " requests to " + abbr(hostsTxt, 70) + " - " + abbr(what, 110)
                     + (riskyTicked().isEmpty() ? "" : "   ⚠ also learning from " + names(riskyTicked())));
-            banner.setBackground(new Color(0xD9, 0x73, 0x0D));
+            banner.setBackground(live ? new Color(0xD9, 0x73, 0x0D) : new Color(0xB0, 0x8A, 0x2E));
             banner.setForeground(Color.WHITE);
         } else {
             banner.setText(r.state() == RuleState.ON ? "● Rule enabled, but no host is ticked: requests are not modified"
@@ -1349,17 +1499,20 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
 
     /** Settings part + live counters in the one field. Skipped while it is unchanged or the user is selecting in it. */
     private void renderStatus() {
-        String text = statusBase + " | " + activityText(calls.get(), applied.get(), lastApplied)
+        String text = statusBase + " | " + activityText(calls.get(), hostMatched.get(), changed.get(), unchanged.get(), lastApplied)
                 + (failed.get() > 0 ? " | FAILED " + failed.get() + "x: " + lastError : "");
         if (text.equals(status.getText()) || status.getSelectedText() != null) return;
         status.setText(text);
         status.setCaretPosition(0);
     }
 
-    /** Proof the rule runs: how often Burp called it, how often on a ticked host (where it changed the request), and the last. */
-    static String activityText(long calls, long applied, String last) {
-        return calls == 0 ? "rule not called yet (Burp has not run it on any request)"
-                : "rule called " + calls + "x, applied to " + applied + (applied > 0 ? ", last " + last : " (no request was for a ticked host)");
+    /** Proof the rule runs, without overstating it (HM-06): how often Burp called it, how often on a ticked host, and
+     *  how many requests it ACTUALLY modified (not merely "applied to"). */
+    static String activityText(long calls, long hostMatched, long changed, long unchanged, String last) {
+        if (calls == 0) return "rule not called yet (Burp has not run it on any request)";
+        if (hostMatched == 0) return "rule called " + calls + "x (no request was for a ticked host)";
+        return "rule called " + calls + "x, matched " + hostMatched + " on ticked host(s), modified " + changed
+                + ", unchanged " + unchanged + (changed > 0 ? ", last " + last : "");
     }
 
     private static String abbr(String s, int n) { return s.length() <= n ? s : s.substring(0, n - 1) + "…"; }
@@ -1400,8 +1553,9 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         if (ruleBusy) return;
         try {
             var info = analyze(api.burpSuite().exportProjectOptionsAsJson(RULES_PATH));
+            boolean wasFailed = pollFailed;
             pollFailed = false;
-            if (!info.equals(rule)) {
+            if (wasFailed || !info.equals(rule)) { // HM-06(d): recovered from an outage, or the state moved: repaint the banner
                 boolean stateChanged = polled && info.state() != rule.state(); // not the first read after loading
                 rule = info;
                 SwingUtilities.invokeLater(this::guide);
@@ -1409,7 +1563,10 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
             }
             polled = true;
         } catch (Exception e) {
-            if (!pollFailed) api.logging().logToError("rule poll failed: " + e);
+            if (!pollFailed) { // first failure: log once and show "Rule status unknown" now, not whenever traffic next repaints
+                api.logging().logToError("rule poll failed: " + e);
+                SwingUtilities.invokeLater(this::guide);
+            }
             pollFailed = true;
         }
     }
@@ -1434,8 +1591,10 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
     }
 
     /**
-     * Edit Burp's session rules list, import it, read it back and check the result. If the read-back list is not the
-     * one imported (some other rule changed) the previous list is restored. Controls are greyed while this runs.
+     * Edit Burp's session rules list, import it, read it back and VERIFY it. HM-05: every rule that isn't ours must be
+     * byte-identical before and after the import; if any unrelated rule was added, dropped or changed, the previous list
+     * is restored. HM-04: an edit is declined (never imported) when Burp holds more than one exact HeadMaster rule, since
+     * we can't tell which to touch. Controls are greyed while this runs.
      */
     private void changeRule(UnaryOperator<String> edit, Predicate<RuleInfo> applied) {
         ruleBusy = true;
@@ -1444,16 +1603,21 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
             String err = null;
             try {
                 String before = api.burpSuite().exportProjectOptionsAsJson(RULES_PATH);
-                String edited = edit.apply(before);
-                api.burpSuite().importProjectOptionsFromJson(edited);
-                String after = api.burpSuite().exportProjectOptionsAsJson(RULES_PATH);
-                rule = analyze(after); // trust Burp's state, not ours
-                if (rulesOf(Json.parse(after)).size() != rulesOf(Json.parse(edited)).size()) {
-                    api.burpSuite().importProjectOptionsFromJson(before);
+                if (headMasterRuleCount(Json.parse(before)) > 1) { // HM-04: 0-or-multiple ambiguity (create path has 0 and is fine)
                     rule = analyze(before);
-                    err = "Burp changed other session rules; restored the previous list";
-                } else if (!applied.test(rule)) {
-                    err = "Burp did not apply the change";
+                    err = "0 or multiple exact HeadMaster rules; declined — remove duplicates in Settings > Sessions";
+                } else {
+                    String edited = edit.apply(before);
+                    api.burpSuite().importProjectOptionsFromJson(edited);
+                    String after = api.burpSuite().exportProjectOptionsAsJson(RULES_PATH);
+                    rule = analyze(after); // trust Burp's state, not ours
+                    if (!unrelatedRulesUnchanged(before, after)) {
+                        api.burpSuite().importProjectOptionsFromJson(before);
+                        rule = analyze(before);
+                        err = "Burp changed other session rules; restored the previous list";
+                    } else if (!applied.test(rule)) {
+                        err = "Burp did not apply the change";
+                    }
                 }
             } catch (Exception ex) {
                 err = ex.toString();
@@ -1479,45 +1643,92 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         return o instanceof List<?> l ? (List<Object>) l : List.of();
     }
 
-    /** State of the rule(s) mentioning HeadMaster in Burp's exported session-handling rules. Pure, self-checked. */
+    /**
+     * HM-04: a rule is HeadMaster's iff its `actions` list holds an action with type == "invoke_extension" AND
+     * action_name == "HeadMaster" — an EXACT match, not a substring of the rule's JSON (which would also match a rule
+     * that merely mentions "HeadMaster" in its description, or a different extension's action). Pure, self-checked.
+     */
+    @SuppressWarnings("unchecked")
+    static boolean isHeadMasterRule(Map<String, Object> rule) {
+        if (!(rule.get("actions") instanceof List<?> actions)) return false;
+        for (Object a : actions)
+            if (a instanceof Map<?, ?> m && "invoke_extension".equals(m.get("type")) && "HeadMaster".equals(m.get("action_name")))
+                return true;
+        return false;
+    }
+
+    /** True unless the HeadMaster action itself is disabled (HM-04(c): a disabled action means the extension won't run). */
+    private static boolean headMasterActionEnabled(Map<String, Object> rule) {
+        if (!(rule.get("actions") instanceof List<?> actions)) return false;
+        for (Object a : actions)
+            if (a instanceof Map<?, ?> m && "invoke_extension".equals(m.get("type")) && "HeadMaster".equals(m.get("action_name")))
+                return !Boolean.FALSE.equals(m.get("enabled"));
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static long headMasterRuleCount(Object root) {
+        return rulesOf(root).stream().filter(o -> o instanceof Map && isHeadMasterRule((Map<String, Object>) o)).count();
+    }
+
+    /** State of the exact HeadMaster rule(s) in Burp's exported session-handling rules. Pure, self-checked. */
     @SuppressWarnings("unchecked")
     static RuleInfo analyze(String exported) {
         var state = RuleState.ABSENT;
         var tools = new LinkedHashSet<String>();
         for (Object o : rulesOf(Json.parse(exported))) {
+            if (!(o instanceof Map)) continue;
             var r = (Map<String, Object>) o;
-            if (!Json.write(r).contains("HeadMaster")) continue;
+            if (!isHeadMasterRule(r)) continue;
             if (r.get("tools_scope") instanceof List<?> l) l.forEach(t -> tools.add(String.valueOf(t))); // shown even if disabled
-            if (Boolean.TRUE.equals(r.get("enabled"))) state = RuleState.ON;
+            if (Boolean.TRUE.equals(r.get("enabled")) && headMasterActionEnabled(r)) state = RuleState.ON;
             else if (state == RuleState.ABSENT) state = RuleState.OFF;
         }
         return new RuleInfo(state, String.join(", ", tools));
     }
 
-    /** The same exported rules with only the HeadMaster rule(s)' "enabled" flag set. Pure, self-checked. */
+    /** The same exported rules with the one exact HeadMaster rule's "enabled" flag set. HM-04: declines (returns the
+     *  input unchanged) when there is not exactly one, so an ambiguous edit is never written. Pure, self-checked. */
     @SuppressWarnings("unchecked")
     static String withEnabled(String exported, boolean on) {
         Object root = Json.parse(exported);
+        if (headMasterRuleCount(root) != 1) return exported;
         for (Object o : rulesOf(root)) {
             var r = (Map<String, Object>) o;
-            if (Json.write(r).contains("HeadMaster")) r.put("enabled", on);
+            if (isHeadMasterRule(r)) r.put("enabled", on);
         }
         return Json.write(root);
     }
 
-    /** The same exported rules with the HeadMaster rule(s)' Tools scope set to `tools` (names Burp doesn't list here are kept). */
+    /** The same exported rules with the one exact HeadMaster rule's Tools scope set to `tools` (names Burp doesn't list
+     *  here are kept). HM-04: declines (input unchanged) unless exactly one exact HeadMaster rule exists. Pure, self-checked. */
     @SuppressWarnings("unchecked")
     static String withTools(String exported, Set<String> tools) {
         Object root = Json.parse(exported);
+        if (headMasterRuleCount(root) != 1) return exported;
         for (Object o : rulesOf(root)) {
             var r = (Map<String, Object>) o;
-            if (!Json.write(r).contains("HeadMaster")) continue;
+            if (!isHeadMasterRule(r)) continue;
             var scope = new ArrayList<Object>();
             if (r.get("tools_scope") instanceof List<?> l) l.stream().filter(t -> !RULE_TOOLS.contains(t)).forEach(scope::add);
             RULE_TOOLS.stream().filter(tools::contains).forEach(scope::add);
             r.put("tools_scope", scope);
         }
         return Json.write(root);
+    }
+
+    /** HM-05: every session-handling rule that is NOT ours, serialized in order — the set the import must leave untouched. */
+    @SuppressWarnings("unchecked")
+    private static List<String> unrelatedRules(String exported) {
+        var out = new ArrayList<String>();
+        for (Object o : rulesOf(Json.parse(exported)))
+            if (o instanceof Map<?, ?> m && !isHeadMasterRule((Map<String, Object>) m)) out.add(Json.write(m));
+        return out;
+    }
+
+    /** HM-05: are all the UNRELATED rules byte-identical across two exports? (A real content check, not just list length.) */
+    static boolean unrelatedRulesUnchanged(String before, String after) {
+        return unrelatedRules(before).equals(unrelatedRules(after));
     }
 
     /**
@@ -1746,11 +1957,12 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
     @SuppressWarnings("serial")
     private static final class ValueEditor extends AbstractCellEditor implements TableCellEditor {
         private final JTextArea ta = wrapArea();
+        private final java.util.function.BooleanSupplier reveal; // HM-12: mask the value in the editor too, unless Reveal is on
 
-        ValueEditor() { ta.setEditable(false); }
+        ValueEditor(java.util.function.BooleanSupplier reveal) { this.reveal = reveal; ta.setEditable(false); }
 
         @Override public Component getTableCellEditorComponent(JTable t, Object v, boolean sel, int r, int c) {
-            ta.setText(String.valueOf(v));
+            ta.setText(reveal.getAsBoolean() ? String.valueOf(v) : mask(String.valueOf(v)));
             ta.setBackground(t.getBackground());
             ta.setForeground(t.getForeground());
             SwingUtilities.invokeLater(() -> { ta.requestFocusInWindow(); ta.selectAll(); });
@@ -1763,6 +1975,9 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
             return !(e instanceof MouseEvent m) || m.getClickCount() >= 2;
         }
     }
+
+    /** HM-12: masked form of a captured value for the table — hides the secret, keeps its length visible. Pure, self-checked. */
+    static String mask(String v) { return v.isEmpty() ? "" : "•••••• (" + v.length() + " chars)"; }
 
     private static Color stripe(JTable t, int row) {
         Color b = t.getBackground();
@@ -1800,12 +2015,12 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         var rend = wrapArea();
         rend.setOpaque(true);
         capTable.getColumnModel().getColumn(4).setCellRenderer((t, v, sel, foc, r, c) -> {
-            rend.setText(String.valueOf(v));
+            rend.setText(revealValues ? String.valueOf(v) : mask(String.valueOf(v))); // HM-12: masked unless Reveal is on
             rend.setBackground(sel ? t.getSelectionBackground() : stripe(t, r));
             rend.setForeground(sel ? t.getSelectionForeground() : t.getForeground());
             return rend;
         });
-        capTable.getColumnModel().getColumn(4).setCellEditor(new ValueEditor());
+        capTable.getColumnModel().getColumn(4).setCellEditor(new ValueEditor(() -> revealValues));
         capTable.addComponentListener(new java.awt.event.ComponentAdapter() {
             @Override public void componentResized(java.awt.event.ComponentEvent e) { fitRows(); }
         });
@@ -1818,8 +2033,33 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         capBtns[2] = button("Freeze", e -> toggleFreeze());
         capBtns[2].setToolTipText("Keep this exact value: the app's later Set-Cookie / headers no longer replace it");
         capBtns[3] = button("Remove", e -> removeSelected());
-        capBtns[3].setToolTipText("Delete from HeadMaster's saved session; it comes back if the app sets it again");
+        // HM-07(b): accurate about when a removed value comes back — a response OR a proxied request can re-learn it.
+        capBtns[3].setToolTipText("<html><body style='width:320px'>Delete from HeadMaster's saved session. It returns if the "
+                + "app sets it in a response, or a proxied request carries it, while \"Learn from\" is on, capture isn't "
+                + "paused, and the host is in scope.</body></html>");
         capBtns[4] = button("Select all", e -> capTable.selectAll());
+
+        // HM-03: stop learning new values without clearing the session (e.g. while you log in elsewhere or test another account).
+        pauseBtn.setToolTipText("<html><body style='width:320px'>Stop learning new cookie/header values. The captured session "
+                + "is kept and still injected; host discovery still runs. Use while logging in elsewhere or testing another "
+                + "account, so that traffic can't overwrite the good session.</body></html>");
+        pauseBtn.addActionListener(e -> {
+            capturePaused = pauseBtn.isSelected();
+            pauseBtn.setText(capturePaused ? "Resume capture" : "Pause capture");
+            setStatus(capturePaused ? "capture paused: not learning new values" : "capture resumed");
+        });
+        // HM-12: captured values are masked by default; Reveal shows the real text. Copy/Send-to-Decoder always use the real value.
+        revealBtn.setToolTipText("<html><body style='width:320px'>Show the real captured values in the table. They are masked "
+                + "by default so a shoulder-surfer or a screen-share can't read a live session token. Copy and Send to "
+                + "Decoder always operate on the real value.</body></html>");
+        revealBtn.addActionListener(e -> {
+            revealValues = revealBtn.isSelected();
+            revealBtn.setText(revealValues ? "Hide values" : "Reveal values");
+            if (capTable.isEditing()) capTable.getCellEditor().cancelCellEditing(); // HM-12: don't keep a revealed editor open
+            fitRows();
+            capTable.repaint();
+            onCapSelection(); // HM-12: re-render the decoded pane for the current selection under the new reveal state
+        });
 
         var popup = new JPopupMenu();
         for (var spec : List.<Map.Entry<String, Runnable>>of(
@@ -1850,6 +2090,8 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
 
         var btns = new JPanel(new GridLayout(0, 1, 0, 3));
         for (var b : capBtns) btns.add(b);
+        btns.add(revealBtn); // HM-12
+        btns.add(pauseBtn);  // HM-03
         var west = new JPanel(new BorderLayout());
         west.add(btns, BorderLayout.NORTH);
         var scroll = new JScrollPane(capTable, ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
@@ -1882,7 +2124,7 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         if (w <= 0) return;
         var probe = wrapArea();
         for (int r = 0; r < caps.rows.size(); r++) {
-            probe.setText(caps.rows.get(r).value());
+            probe.setText(revealValues ? caps.rows.get(r).value() : mask(caps.rows.get(r).value())); // HM-12: size to what's shown
             probe.setSize(w, Short.MAX_VALUE);
             capTable.setRowHeight(r, Math.max(capTable.getRowHeight(), probe.getPreferredSize().height));
         }
@@ -1930,9 +2172,12 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         var sel = selectedCaps();
         for (int i : new int[]{0, 1, 2, 3}) capBtns[i].setEnabled(!sel.isEmpty());
         capBtns[2].setText(!sel.isEmpty() && sel.stream().allMatch(Cap::frozen) ? "Unfreeze" : "Freeze");
-        String d = sel.size() == 1 ? decode(sel.get(0).value()) : null;
-        decoded.setText(sel.size() == 1 ? (d != null ? d : "(no known encoding detected)")
-                : sel.isEmpty() ? "(select a value to see it decoded)" : "(select a single value to see it decoded)");
+        // HM-12: the decoded pane shows the raw/decoded secret, so gate it on Reveal like the table and editor.
+        String d = sel.size() == 1 && revealValues ? decode(sel.get(0).value()) : null;
+        decoded.setText(sel.size() != 1
+                ? (sel.isEmpty() ? "(select a value to see it decoded)" : "(select a single value to see it decoded)")
+                : !revealValues ? "(enable \"Reveal values\" to decode)"
+                : d != null ? d : "(no known encoding detected)");
         decoded.setCaretPosition(0);
     }
 
@@ -2155,8 +2400,9 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         assert Json.parse(esc).equals(Json.parse(Json.write(Json.parse(esc))));       // escapes survive a round trip
         assert analyze(exp).state() == RuleState.ABSENT;
         assert analyze("{}").state() == RuleState.ABSENT;                              // nothing to find, no throw
-        String mine = exp.replace("\"rules\":[", "\"rules\":[{\"actions\":[{\"type\":\"x\",\"name\":\"HeadMaster\"}],"
-                + "\"enabled\":false,\"tools_scope\":[\"Scanner\",\"Intruder\"]},");
+        // an EXACT HeadMaster rule (an invoke_extension action named HeadMaster), rule-level disabled
+        String mine = exp.replace("\"rules\":[", "\"rules\":[{\"actions\":[{\"action_name\":\"HeadMaster\",\"enabled\":true,"
+                + "\"type\":\"invoke_extension\"}],\"enabled\":false,\"tools_scope\":[\"Scanner\",\"Intruder\"]},");
         assert analyze(mine).state() == RuleState.OFF;
         var on = analyze(withEnabled(mine, true));
         assert on.state() == RuleState.ON && on.tools().equals("Scanner, Intruder");
@@ -2190,7 +2436,17 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         cf.guide();
         assert cf.banner.getText().contains("no host is ticked");
         cf.hosts.setAll(true);
+        // HM-06(c): ON + ticked but nothing modified yet is "Armed", not "LIVE"
+        assert cf.banner.getText().contains("Armed") && cf.banner.getText().contains("Scanner") && !cf.banner.getText().contains("LIVE");
+        cf.changed.incrementAndGet();
+        cf.guide();
         assert cf.banner.getText().contains("LIVE") && cf.banner.getText().contains("Scanner");
+        // HM-06(d): while the rule poll is failing, the banner admits it doesn't know the state
+        cf.pollFailed = true;
+        cf.guide();
+        assert cf.banner.getText().contains("Rule status unknown");
+        cf.pollFailed = false;
+        cf.guide();
 
         // risky "Learn from" tools: warning appears as soon as one is ticked, and rides on the LIVE banner
         cf.toolBoxes.get(ToolType.PROXY).setSelected(true);
@@ -2327,14 +2583,24 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         var first = cf.sessions.forHost("app.example.org").cookies.get("session");
         put(cf.sessions.forHost("app.example.org").cookies, "session", flask, "app.example.org");
         assert cf.sessions.forHost("app.example.org").cookies.get("session") == first;                              // same value: same entry, same "Updated"
+        // HM-12: values are masked until Reveal is on — the decoded pane AND the double-click editor are gated, not just the cell.
+        cf.revealValues = false;
         cf.capTable.setRowSelectionInterval(0, 0);
+        assert cf.decoded.getText().contains("Reveal");                 // masked by default: the decoded secret is not shown
+        assert cf.capTable.editCellAt(0, 4, new java.awt.event.MouseEvent(cf.capTable, 0, 0, 0, 1, 1, 2, false))
+                && cf.capTable.getEditorComponent() instanceof javax.swing.JTextArea mta
+                && mta.getText().equals(mask(flask));                   // double-click shows the mask, not the token
+        cf.capTable.removeEditor();
+        cf.revealValues = true;                                         // turn Reveal on
+        cf.onCapSelection();
         assert cf.decoded.getText().startsWith("Signed cookie");
         cf.capTable.setRowSelectionInterval(1, 1);
         assert cf.decoded.getText().startsWith("JWT");
         assert cf.capTable.editCellAt(1, 4, new java.awt.event.MouseEvent(cf.capTable, 0, 0, 0, 1, 1, 2, false))
                 && cf.capTable.getEditorComponent() instanceof javax.swing.JTextArea ta
-                && ta.getText().equals("Bearer " + jwt);                    // double-click opens the exact, copyable value
+                && ta.getText().equals("Bearer " + jwt);                // reveal on: double-click opens the exact, copyable value
         cf.capTable.removeEditor();
+        cf.revealValues = false;                                        // leave masking on (its default)
         cf.capTable.setRowSelectionInterval(0, 1);
         cf.removeSelected();
         assert cf.sessions.forHost("app.example.org").cookies.isEmpty() && cf.sessions.forHost("app.example.org").headers.isEmpty() && cf.caps.rows.isEmpty();
@@ -2379,8 +2645,10 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         cf.rebuild();
 
         // static headers: unusable lines are reported; hint when the rule's tools lack Proxy (statics would miss browser traffic)
-        assert activityText(0, 0, "").contains("not called") && activityText(5, 0, "").contains("no request was for a ticked host");
-        assert activityText(5, 3, "12:00:01 a.example.org/x").equals("rule called 5x, applied to 3, last 12:00:01 a.example.org/x");
+        assert activityText(0, 0, 0, 0, "").contains("not called") && activityText(5, 0, 0, 0, "").contains("no request was for a ticked host");
+        assert activityText(5, 3, 2, 1, "12:00:01 a.example.org/x")
+                .equals("rule called 5x, matched 3 on ticked host(s), modified 2, unchanged 1, last 12:00:01 a.example.org/x");
+        assert activityText(5, 3, 0, 3, "").endsWith("modified 0, unchanged 3"); // matched but no change: no overstating, no "last"
         // tab dot: only while another tab is showing, cleared when ours is opened, works with Burp's custom tab label too
         var tp = new JTabbedPane();
         tp.addTab("Other", new JPanel());
@@ -2454,6 +2722,88 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         cf.guide();
         assert !cf.steps[2].getText().contains("tick Proxy");
         cf.statics = List.of();
+
+        // ---- fixes HM-01..HM-12: pure-helper checks ------------------------------------------------------------------
+        // HM-01: the followed session goes on a plaintext request only with the explicit opt-in; statics are not gated here
+        assert injectFollowed(true, false) && injectFollowed(true, true);   // TLS: always
+        assert !injectFollowed(false, false) && injectFollowed(false, true); // HTTP: only when opted in
+
+        // HM-02: the follow allowlist prunes captured cookies too (symmetric to the header prune)
+        cf.sessions = new Sessions("isolated");
+        cf.names = Set.of("keep");
+        var pruneJar = cf.sessions.forHost("prune.example.org").cookies;
+        pruneJar.put("keep", new Val("1", 0, "prune.example.org"));
+        pruneJar.put("drop", new Val("2", 0, "prune.example.org"));
+        cf.pruneCookies();
+        assert pruneJar.containsKey("keep") && !pruneJar.containsKey("drop"); // excluded gone, kept remains
+        cf.names = Set.of();                                                  // blank allowlist = follow all = prune nothing
+        pruneJar.put("drop", new Val("2", 0, "prune.example.org"));
+        cf.pruneCookies();
+        assert pruneJar.containsKey("drop");
+        cf.sessions = new Sessions("isolated");
+
+        // HM-03: pause toggle flips the flag; overwrite warning fires only on a real change from another host/source
+        cf.pauseBtn.doClick();
+        assert cf.capturePaused && cf.pauseBtn.getText().equals("Resume capture");
+        cf.pauseBtn.doClick();
+        assert !cf.capturePaused && cf.pauseBtn.getText().equals("Pause capture");
+        assert overwriteWarn(new Val("a", 0, "h1"), "b", "h2", "response", "response");        // different host
+        assert overwriteWarn(new Val("a", 0, "h1"), "b", "h1", "response", "proxy-request");   // same host, different source
+        assert !overwriteWarn(new Val("a", 0, "h1"), "a", "h2", "response", "proxy-request");  // value unchanged
+        assert !overwriteWarn(new Val("a", 0, "h1", true), "b", "h2", "response", "proxy-request"); // frozen is sacrosanct
+        assert !overwriteWarn(null, "b", "h2", null, "response");                              // nothing to overwrite
+        assert !overwriteWarn(new Val("a", 0, "h1"), "b", "h1", null, "response");             // same host, no prior source: quiet
+
+        // HM-04: EXACT HeadMaster-rule detection, not a substring of the JSON
+        assert isHeadMasterRule(Map.<String, Object>of("actions",
+                List.of(Map.of("type", "invoke_extension", "action_name", "HeadMaster"))));
+        assert !isHeadMasterRule(Map.<String, Object>of("actions",
+                List.of(Map.of("type", "invoke_extension", "action_name", "Other"))));         // (b) different action_name
+        assert !isHeadMasterRule(Map.<String, Object>of("description", "HeadMaster"));          // mention only
+        String descOnly = exp.replace("\"rules\":[", "\"rules\":[{\"actions\":[{\"action_name\":\"Other\",\"enabled\":true,"
+                + "\"type\":\"invoke_extension\"}],\"description\":\"mentions HeadMaster\",\"enabled\":true,\"tools_scope\":[\"Scanner\"]},");
+        assert analyze(descOnly).state() == RuleState.ABSENT;                                   // (a) description mention ignored
+        String otherType = exp.replace("\"rules\":[", "\"rules\":[{\"actions\":[{\"action_name\":\"HeadMaster\",\"enabled\":true,"
+                + "\"type\":\"run_macro\"}],\"enabled\":true,\"tools_scope\":[\"Scanner\"]},");
+        assert analyze(otherType).state() == RuleState.ABSENT;                                  // (b) wrong action type
+        String actOff = exp.replace("\"rules\":[", "\"rules\":[{\"actions\":[{\"action_name\":\"HeadMaster\",\"enabled\":false,"
+                + "\"type\":\"invoke_extension\"}],\"enabled\":true,\"tools_scope\":[\"Scanner\"]},");
+        assert analyze(actOff).state() == RuleState.OFF;                                        // (c) disabled action => OFF
+        String two = mine.replace("\"rules\":[", "\"rules\":[{\"actions\":[{\"action_name\":\"HeadMaster\",\"enabled\":true,"
+                + "\"type\":\"invoke_extension\"}],\"enabled\":true,\"tools_scope\":[\"Repeater\"]},");
+        assert headMasterRuleCount(Json.parse(two)) == 2;
+        assert withEnabled(two, false).equals(two) && withTools(two, Set.of("Proxy")).equals(two); // (d) 2 rules => writes decline
+        assert withEnabled("{}", true).equals("{}") && withTools("{}", Set.of("Proxy")).equals("{}"); // 0 rules => decline
+
+        // HM-05: unrelated rules must be byte-identical across before/after, not merely equal in count
+        assert unrelatedRulesUnchanged(exp, withRule(exp));                 // appending our rule leaves others untouched
+        assert unrelatedRulesUnchanged(mine, withEnabled(mine, true));      // toggling ours leaves others untouched
+        assert !unrelatedRulesUnchanged(exp, exp.replace("\"Scanner\"]", "\"Scanner\",\"Proxy\"]")); // an unrelated rule changed
+
+        // HM-06: the activity summary reflects the FINAL request's headers (set-then-removed does not appear)
+        assert headerChanges(List.<String[]>of(new String[]{"Host", "h"}),
+                List.<String[]>of(new String[]{"Host", "h"}, new String[]{"X-A", "1"})).equals(List.of("X-A")); // added
+        assert headerChanges(List.<String[]>of(new String[]{"Host", "h"}, new String[]{"X-A", "1"}),
+                List.<String[]>of(new String[]{"Host", "h"})).equals(List.of("-X-A"));                          // removed
+        assert headerChanges(List.<String[]>of(new String[]{"Host", "h"}),
+                List.<String[]>of(new String[]{"Host", "h"})).isEmpty();                                        // set then removed
+        assert headerChanges(List.<String[]>of(new String[]{"cookie", "a=1"}),
+                List.<String[]>of(new String[]{"Cookie", "a=2"})).equals(List.of("Cookie"));                    // changed, final casing
+
+        // HM-08: empty "Learn from" selection survives a reload instead of reverting to defaults
+        assert selectedTools(null).defaulted() && selectedTools(null).tools().equals(EnumSet.of(ToolType.PROXY, ToolType.SCANNER));
+        assert selectedTools("").defaulted();                                                   // legacy empty = defaults
+        assert !selectedTools("none").defaulted() && selectedTools("none").tools().isEmpty();   // sentinel = explicit empty
+        assert !selectedTools("PROXY,SCANNER").defaulted()
+                && selectedTools("PROXY,SCANNER").tools().equals(EnumSet.of(ToolType.PROXY, ToolType.SCANNER));
+        assert selectedTools("REPEATER").tools().equals(EnumSet.of(ToolType.REPEATER));
+
+        // HM-09: duplicate same-name cookies in a request are detectable (name-only identity keeps the last)
+        assert hasDuplicateCookieNames("sid=a; sid=b") && !hasDuplicateCookieNames("sid=a; other=b")
+                && !hasDuplicateCookieNames(null) && !hasDuplicateCookieNames("");
+
+        // HM-12: captured values are masked (length kept, secret hidden)
+        assert mask("").isEmpty() && mask("abcdefghij").equals("•••••• (10 chars)") && mask("x").equals("•••••• (1 chars)");
 
         if (a.length > 0) renderSample(cf, ui, a[0], jwt, enc); // java -Djava.awt.headless=true ... HeadMaster shot.png
         SwingUtilities.invokeAndWait(() -> {
