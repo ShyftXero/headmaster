@@ -172,6 +172,9 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
     private volatile boolean warnedDupCookie;       // HM-09: the same-name-cookie ambiguity is flagged once, not per request
     private volatile List<String[]> statics = List.of();   // {name, value}; value null = remove header
     private int staticBad;                                  // static-header lines that were not usable
+    // Counter invariant: hostMatched == changed + unchanged + (inject-level throws). A PER-RULE failure bumps `failed` but
+    // the request still finishes and lands in changed/unchanged; only an inject-level throw skips changed/unchanged. So
+    // `failed` is an independent tally of rule/inject errors, NOT a fourth bucket of hostMatched.
     private final java.util.concurrent.atomic.AtomicLong calls = new java.util.concurrent.atomic.AtomicLong();       // Burp ran the rule
     private final java.util.concurrent.atomic.AtomicLong hostMatched = new java.util.concurrent.atomic.AtomicLong(); // ...on a ticked host (inject ran)
     private final java.util.concurrent.atomic.AtomicLong changed = new java.util.concurrent.atomic.AtomicLong();     // ...and the final request really differed (HM-06)
@@ -565,7 +568,7 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
     /** Plain hostnames and "*.domain" globs become regexes; anything else is assumed to already be one. */
     static String toRegex(String s) {
         s = s.trim();
-        return s.matches("[A-Za-z0-9.*-]+") ? s.replace(".", "\\.").replace("*", ".*") : s;
+        return s.matches("[A-Za-z0-9._*-]+") ? s.replace(".", "\\.").replace("*", ".*") : s; // '_' is a plain host char, not a regex
     }
 
     // ---- rules engine: ordered Set / Remove / Replace on a header, cookie, query parameter or the body ----------
@@ -1122,7 +1125,9 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         allowHttpBox.setAlignmentX(Component.LEFT_ALIGNMENT);
         allowHttpBox.setToolTipText("<html><body style='width:340px'>Off by default. HeadMaster never injects the followed "
                 + "session (captured cookies / Authorization / CSRF headers) onto a plaintext <b>http://</b> request, so the "
-                + "token can't leak in the clear. Tick only if the target is genuinely HTTP-only and you accept that.</body></html>");
+                + "token can't leak in the clear. <b>Ticking this also makes HeadMaster learn session values from plaintext "
+                + "traffic</b>, which a network attacker can forge (session-fixation risk). Tick only if the target is "
+                + "genuinely HTTP-only and you accept both.</body></html>");
         allowHttpBox.addActionListener(e -> apply());
         form.add(allowHttpBox);
 
@@ -2295,7 +2300,11 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         } catch (RuntimeException e) {
             // not base64
         }
-        return v.matches("(?s).*%[0-9A-Fa-f]{2}.*") ? "URL-decoded\n" + URLDecoder.decode(v, StandardCharsets.UTF_8) : null;
+        try {
+            return v.matches("(?s).*%[0-9A-Fa-f]{2}.*") ? "URL-decoded\n" + URLDecoder.decode(v, StandardCharsets.UTF_8) : null;
+        } catch (IllegalArgumentException e) {
+            return null; // a stray %XX that isn't valid hex (e.g. "%g7"): not URL-encoded after all, don't crash the EDT
+        }
     }
 
     private static String nz(String s) { return s == null ? "" : s; }
@@ -2368,6 +2377,7 @@ public class HeadMaster implements BurpExtension, HttpHandler, SessionHandlingAc
         assert toRegex(" app.example.org ").equals("app\\.example\\.org");
         assert toRegex("*.example.org").equals(".*\\.example\\.org");
         assert toRegex("app\\.example\\.org").equals("app\\.example\\.org"); // already a regex: untouched
+        assert toRegex("corp_sso.example.com").equals("corp_sso\\.example\\.com"); // '_' host: dots escaped, not raw-regex wildcards
         assert toRegex("(a|b)\\.com").equals("(a|b)\\.com");
         // converted patterns must be anchored full matches that do not leak to look-alike hosts
         var ci = Pattern.CASE_INSENSITIVE;

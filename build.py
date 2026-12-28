@@ -106,9 +106,12 @@ def main():
             compile_cmd_prefix + ["-Xlint:all", "-cp", str(burp_jar), "-d", str(out), str(src)],
             check=True,
         )
+        # headless + timeout: the self-check builds Swing components, so a FAILED assertion leaves a non-daemon AWT thread
+        # (and a running Swing timer) that would otherwise hang the JVM forever instead of reporting the failure.
         subprocess.run(
-            [java, "-ea", "-cp", str(out) + os.pathsep + str(burp_jar), "HeadMaster"],
+            [java, "-ea", "-Djava.awt.headless=true", "-cp", str(out) + os.pathsep + str(burp_jar), "HeadMaster"],
             check=True,
+            timeout=120,
         )
 
         staged = build / "HeadMaster.jar"
@@ -128,6 +131,8 @@ def main():
         print("built", final)
     except subprocess.CalledProcessError as e:
         fail("compile or self-check failed (exit %s); previous HeadMaster.jar left intact." % e.returncode)
+    except subprocess.TimeoutExpired:
+        fail("self-check timed out (a hung or very slow assertion); previous HeadMaster.jar left intact.")
     finally:
         shutil.rmtree(build, ignore_errors=True)
 
